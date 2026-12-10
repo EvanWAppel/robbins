@@ -31,7 +31,11 @@ def test_usgs_county_series_url():
     )
     assert "state_code=53" in url
     assert "county_code=033" in url
-    assert "site_type_code=ST" in url
+    # USGS gages only: a cooperator id can't be fetched as USGS-<id>.
+    assert "agency_code=USGS" in url
+    # No site-type filter: NWIS countyCd had none, so tidal streams (ST-TS) and
+    # canals stay in, as before.
+    assert "site_type_code" not in url
     assert "parameter_code=00060" in url
     # Pin the daily mean; a gage publishing max/min too would otherwise mix stats.
     assert "statistic_id=00003" in url
@@ -83,11 +87,13 @@ def _page(features, next_url=None):
 
 
 class _Resp:
-    def __init__(self, payload):
+    def __init__(self, payload, status=200):
         self._payload = payload
+        self.status_code = status
 
     def raise_for_status(self):
-        return None
+        if self.status_code >= 400:
+            raise bw.requests.HTTPError(f"{self.status_code}", response=self)
 
     def json(self):
         return self._payload
@@ -108,6 +114,35 @@ def test_fetch_usgs_pages_follows_next_links(monkeypatch):
     calls = _serve(monkeypatch, {"a": _page([{"n": 1}], "b"), "b": _page([{"n": 2}])})
     assert bw.fetch_usgs_pages("a") == [{"n": 1}, {"n": 2}]
     assert calls == ["a", "b"]
+
+
+def test_fetch_usgs_pages_retries_rate_limit_and_server_errors(monkeypatch):
+    replies = [_Resp({}, 429), _Resp({}, 503), _Resp(_page([{"n": 1}]))]
+    sleeps: list[float] = []
+    monkeypatch.setattr(bw.requests, "get", lambda url, **_kw: replies.pop(0))
+    monkeypatch.setattr(bw.time, "sleep", sleeps.append)
+    assert bw.fetch_usgs_pages("a") == [{"n": 1}]
+    assert len(sleeps) == 2
+
+
+def test_fetch_usgs_pages_gives_up_after_attempts(monkeypatch):
+    monkeypatch.setattr(bw.requests, "get", lambda url, **_kw: _Resp({}, 503))
+    monkeypatch.setattr(bw.time, "sleep", lambda s: None)
+    with pytest.raises(bw.requests.HTTPError):
+        bw.fetch_usgs_pages("a")
+
+
+def test_fetch_usgs_pages_does_not_retry_client_errors(monkeypatch):
+    calls: list[str] = []
+
+    def get(url, **_kw):
+        calls.append(url)
+        return _Resp({}, 400)
+
+    monkeypatch.setattr(bw.requests, "get", get)
+    with pytest.raises(bw.requests.HTTPError):
+        bw.fetch_usgs_pages("a")
+    assert calls == ["a"]
 
 
 def test_fetch_usgs_pages_raises_on_repeated_next_link(monkeypatch):
@@ -155,6 +190,25 @@ def test_fetch_county_streamflow_tidy_frame(monkeypatch):
         "obs_date": "2014-01-01", "discharge_cfs": "512", "site_no": "12119000",
         "station_name": "CEDAR RIVER AT RENTON, WA", "lat": 47.5, "lon": -122.2,
     }
+
+
+def test_fetch_county_streamflow_one_row_per_gage_day(monkeypatch):
+    # A site with two daily-mean discharge series (e.g. two sublocations) returns
+    # both from `daily`; raw.river is unique on (site_no, obs_date).
+    gages = bw.parse_usgs_series(
+        [_series("12119000", "CEDAR RIVER AT RENTON, WA", "2026-12-01")],
+        active_since=date(2025, 12, 1),
+    )
+    monkeypatch.setattr(bw, "fetch_usgs_gages", lambda *a, **k: gages)
+    monkeypatch.setattr(
+        bw, "fetch_usgs_dv",
+        lambda site, *a: pd.DataFrame(
+            {"obs_date": ["2014-01-01", "2014-01-01", "2014-01-02"], "value": ["512", "510", "498"]}
+        ),
+    )
+    df = bw.fetch_county_streamflow("53033", "00060", "2014-01-01", date(2026, 12, 10))
+    assert list(df["obs_date"]) == ["2014-01-01", "2014-01-02"]
+    assert list(df["discharge_cfs"]) == ["512", "498"]
 
 
 def test_fetch_county_streamflow_no_gages_is_empty(monkeypatch):

@@ -249,11 +249,16 @@ Tacoma whether a public production layer is coming back.
 Legacy NWIS dv (`waterservices.usgs.gov/nwis/dv`) stopped answering on 2026-11-28,
 found by gregan (its D14), so `build_river` would fail every Docker build. Gage
 discovery now reads `combined-metadata` filtered by `state_code` + `county_code`,
-stream sites, discharge `00060` and the daily mean `00003`; each gage's values then
+`agency_code=USGS`, discharge `00060` and the daily mean `00003` (no site-type
+filter, matching NWIS `countyCd`); each gage's values then
 come from `daily`, one call per gage, the same fetcher gregan ships. `raw.river`
 keeps its columns and `site_no` ids, so staging and marts are unchanged.
 NWIS's `siteStatus=active` has no OGC filter, so a gage counts as active when its
 daily-mean series has a value in the last 400 days (`USGS_ACTIVE_DAYS`).
+Per-gage calls retry 429/5xx with backoff, and a site with several daily-mean
+series keeps one value per day so `raw.river` stays unique on gage-day. A gage that
+metadata calls active but returns no values still fails the build (house rule: no
+hidden errors); if that proves flaky, the alternative is to log and skip the gage.
 **Rejected:** a bbox query on `daily` (pulls gages across county lines and every
 statistic), and keeping NWIS behind a fallback (the service is down, not flaky).
 Not verified against the live API from the cloud session (usgs.gov unreachable

@@ -259,6 +259,9 @@ USGS_MAX_PAGES = 50
 # NWIS's siteStatus=active had no OGC equivalent: a gage counts as active when its
 # daily-mean series has a value within this many days of the build.
 USGS_ACTIVE_DAYS = 400
+# 429 and 5xx are retried with backoff; the build now makes one call per gage, so
+# a single transient error shouldn't fail it. Other HTTP errors propagate.
+USGS_ATTEMPTS = 4
 USGS_HEADERS = {"User-Agent": "robbins/0.1 (puget sound open-data)"}
 
 
@@ -273,16 +276,35 @@ def usgs_daily_url(site: str, param: str, start: str, end: str) -> str:
 
 
 def usgs_county_series_url(fips5: str, param: str) -> str:
-    """Every stream gage's daily-mean ``param`` series in one county.
+    """Every USGS gage's daily-mean ``param`` series in one county.
+
+    No site-type filter, like the NWIS ``countyCd`` query it replaces, so tidal
+    streams and canals stay in. ``agency_code=USGS`` keeps ids fetchable as
+    ``USGS-<site>``.
 
     ``fips5`` is the 5-digit state+county FIPS (e.g. ``53033`` = King), split into
     the API's ``state_code`` (``53``) and ``county_code`` (``033``).
     """
     return (
         f"{USGS_OGC_BASE}/combined-metadata/items?f=json"
-        f"&state_code={fips5[:2]}&county_code={fips5[2:]}&site_type_code=ST"
+        f"&state_code={fips5[:2]}&county_code={fips5[2:]}&agency_code=USGS"
         f"&parameter_code={param}&statistic_id={USGS_DAILY_MEAN}&limit=10000"
     )
+
+
+def _usgs_get(url: str) -> dict:
+    """GET one USGS API page, retrying 429 / 5xx with backoff."""
+    for attempt in range(1, USGS_ATTEMPTS + 1):
+        resp = requests.get(url, timeout=SODA_TIMEOUT, headers=USGS_HEADERS)
+        transient = resp.status_code == 429 or resp.status_code >= 500
+        if transient and attempt < USGS_ATTEMPTS:
+            log.warning("USGS %s answered %d; retry %d of %d",
+                        url, resp.status_code, attempt, USGS_ATTEMPTS - 1)
+            time.sleep(2 ** attempt)
+            continue
+        resp.raise_for_status()
+        return resp.json()
+    raise AssertionError("unreachable")
 
 
 def fetch_usgs_pages(url: str) -> list[dict]:
@@ -300,9 +322,7 @@ def fetch_usgs_pages(url: str) -> list[dict]:
         if len(seen) >= USGS_MAX_PAGES:
             raise RuntimeError(f"USGS API paged more than {USGS_MAX_PAGES} pages: {url}")
         seen.add(next_url)
-        resp = requests.get(next_url, timeout=SODA_TIMEOUT, headers=USGS_HEADERS)
-        resp.raise_for_status()
-        page = resp.json()
+        page = _usgs_get(next_url)
         features.extend(page["features"])
         next_url = next(
             (ln["href"] for ln in page.get("links", []) if ln.get("rel") == "next"), None
@@ -362,6 +382,13 @@ def fetch_county_streamflow(fips5: str, param: str, start: str, today: date) -> 
     frames: list[pd.DataFrame] = []
     for gage in gages.to_dict("records"):
         dv = fetch_usgs_dv(gage["site_no"], param, start, today.isoformat())
+        # A site with several daily-mean series (sublocations) returns them all;
+        # keep the first value per day so raw.river stays one row per gage-day.
+        deduped = dv.drop_duplicates("obs_date")
+        if len(deduped) < len(dv):
+            log.warning("  USGS %s: dropped %d duplicate gage-days",
+                        gage["site_no"], len(dv) - len(deduped))
+        dv = deduped
         frames.append(dv.rename(columns={"value": "discharge_cfs"}).assign(**gage))
     if not frames:
         return pd.DataFrame(columns=_USGS_COLUMNS)
