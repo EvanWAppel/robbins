@@ -112,7 +112,7 @@ sources:
           site/day are averaged in staging; AQI is the cross-pollutant comparable.
       - name: river
         description: >
-          Regional daily streamflow (USGS NWIS, param 00060), one row per gage-day
+          Regional daily streamflow (USGS Water Data OGC API, param 00060), one row per gage-day
           across every active gage in the region's counties (Island & Kitsap have
           none). obs_date (ISO timestamp text), discharge_cfs, site_no, station_name,
           lat/lon, county (5-digit FIPS), county_name, is_headline (the county's gage with

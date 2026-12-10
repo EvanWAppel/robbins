@@ -9,85 +9,216 @@ must parse to an empty frame, not raise — absence is a real, expected state.
 
 from __future__ import annotations
 
+from datetime import date
+
+import pandas as pd
+import pytest
+
 import build_warehouse as bw
 import city_config as cfg
 
 
 # --------------------------------------------------------------------------- #
-# USGS NWIS — county-scoped daily streamflow                                   #
+# USGS Water Data OGC API — county-scoped daily streamflow                     #
 # --------------------------------------------------------------------------- #
-def test_usgs_county_dv_url():
-    url = bw.usgs_nwis_dv_county_url("53033", "00060", "2014-01-01", "2024-12-31")
-    assert url.startswith("https://waterservices.usgs.gov/nwis/dv/?format=json")
-    assert "countyCd=53033" in url
-    assert "parameterCd=00060" in url
-    assert "startDT=2014-01-01" in url
-    assert "endDT=2024-12-31" in url
-    assert "siteStatus=active" in url
+# Legacy NWIS dv (countyCd=...) stopped answering on 2026-11-28. Gage discovery
+# now reads combined-metadata (state_code + county_code), then one daily call per
+# gage, as gregan does for its single gage.
+def test_usgs_county_series_url():
+    url = bw.usgs_county_series_url("53033", "00060")
+    assert url.startswith(
+        "https://api.waterdata.usgs.gov/ogcapi/v0/collections/combined-metadata/items?f=json"
+    )
+    assert "state_code=53" in url
+    assert "county_code=033" in url
+    # USGS gages only: a cooperator id can't be fetched as USGS-<id>.
+    assert "agency_code=USGS" in url
+    # No site-type filter: NWIS countyCd had none, so tidal streams (ST-TS) and
+    # canals stay in, as before.
+    assert "site_type_code" not in url
+    assert "parameter_code=00060" in url
     # Pin the daily mean; a gage publishing max/min too would otherwise mix stats.
-    assert "statCd=00003" in url
+    assert "statistic_id=00003" in url
 
 
-# A two-gage county payload in USGS NWIS dv JSON shape.
-_USGS_PAYLOAD = {
-    "value": {
-        "timeSeries": [
-            {
-                "sourceInfo": {
-                    "siteName": "CEDAR RIVER AT RENTON, WA",
-                    "siteCode": [{"value": "12119000"}],
-                    "geoLocation": {
-                        "geogLocation": {"latitude": 47.4826, "longitude": -122.2015}
-                    },
-                },
-                "values": [
-                    {
-                        "value": [
-                            {"dateTime": "2014-01-01T00:00:00.000", "value": "512"},
-                            {"dateTime": "2014-01-02T00:00:00.000", "value": "498"},
-                        ]
-                    }
-                ],
-            },
-            {
-                "sourceInfo": {
-                    "siteName": "GREEN RIVER NEAR AUBURN, WA",
-                    "siteCode": [{"value": "12113000"}],
-                    "geoLocation": {
-                        "geogLocation": {"latitude": 47.31, "longitude": -122.20}
-                    },
-                },
-                "values": [
-                    {"value": [{"dateTime": "2014-01-01T00:00:00.000", "value": "1400"}]}
-                ],
-            },
-        ]
+def _series(site, name, end, lon=-122.2, lat=47.4, stat="00003"):
+    return {
+        "type": "Feature",
+        "geometry": {"type": "Point", "coordinates": [lon, lat]},
+        "properties": {
+            "monitoring_location_id": f"USGS-{site}",
+            "monitoring_location_name": name,
+            "statistic_id": stat,
+            "end": end,
+        },
     }
-}
 
 
-def test_parse_usgs_dv_multi_site():
-    df = bw.parse_usgs_dv(_USGS_PAYLOAD)
-    assert len(df) == 3  # 2 + 1 daily rows
-    assert set(df["site_no"]) == {"12119000", "12113000"}
-    assert set(df.columns) >= {
-        "obs_date",
-        "discharge_cfs",
-        "site_no",
-        "station_name",
-        "lat",
-        "lon",
-    }
-    cedar = df[df["site_no"] == "12119000"]
-    assert list(cedar["discharge_cfs"]) == ["512", "498"]
-    assert cedar["station_name"].iloc[0] == "CEDAR RIVER AT RENTON, WA"
+def test_parse_usgs_series_keeps_active_daily_gages():
+    feats = [
+        _series("12119000", "CEDAR RIVER AT RENTON, WA", "2026-12-01T00:00:00+00:00",
+                lon=-122.2015, lat=47.4826),
+        # Same gage listed twice (another time series): one row.
+        _series("12119000", "CEDAR RIVER AT RENTON, WA", "2026-11-30T00:00:00+00:00"),
+        # Retired gage (last value 2018) is not "active".
+        _series("12100000", "OLD GAGE, WA", "2018-09-30T00:00:00+00:00"),
+        # A non-daily-mean statistic is ignored.
+        _series("12113000", "GREEN RIVER NEAR AUBURN, WA", "2026-12-01", stat="00001"),
+        # No end date: activity can't be confirmed.
+        _series("12112600", "SOOS CREEK, WA", None),
+    ]
+    df = bw.parse_usgs_series(feats, active_since=date(2025, 12, 1))
+    assert list(df["site_no"]) == ["12119000"]
+    row = df.iloc[0]
+    assert row["station_name"] == "CEDAR RIVER AT RENTON, WA"
+    assert (row["lat"], row["lon"]) == (47.4826, -122.2015)
 
 
-def test_parse_usgs_dv_empty_county_is_empty_frame():
-    # Island/Kitsap: no gages -> empty timeSeries -> empty frame, no raise.
-    df = bw.parse_usgs_dv({"value": {"timeSeries": []}})
+def test_parse_usgs_series_empty_county_is_empty_frame():
+    # Island/Kitsap: no gages -> empty frame with the gage columns, no raise.
+    df = bw.parse_usgs_series([], active_since=date(2025, 12, 1))
     assert df.empty
-    assert set(df.columns) >= {"obs_date", "discharge_cfs", "site_no"}
+    assert list(df.columns) == ["site_no", "station_name", "lat", "lon"]
+
+
+def _page(features, next_url=None):
+    links = [{"rel": "next", "href": next_url}] if next_url else []
+    return {"features": features, "links": links}
+
+
+class _Resp:
+    def __init__(self, payload, status=200):
+        self._payload = payload
+        self.status_code = status
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise bw.requests.HTTPError(f"{self.status_code}", response=self)
+
+    def json(self):
+        return self._payload
+
+
+def _serve(monkeypatch, pages: dict):
+    calls: list[str] = []
+
+    def fake_get(url, **_kw):
+        calls.append(url)
+        return _Resp(pages[url])
+
+    monkeypatch.setattr(bw.requests, "get", fake_get)
+    return calls
+
+
+def test_fetch_usgs_pages_follows_next_links(monkeypatch):
+    calls = _serve(monkeypatch, {"a": _page([{"n": 1}], "b"), "b": _page([{"n": 2}])})
+    assert bw.fetch_usgs_pages("a") == [{"n": 1}, {"n": 2}]
+    assert calls == ["a", "b"]
+
+
+def test_fetch_usgs_pages_retries_rate_limit_and_server_errors(monkeypatch):
+    replies = [_Resp({}, 429), _Resp({}, 503), _Resp(_page([{"n": 1}]))]
+    sleeps: list[float] = []
+    monkeypatch.setattr(bw.requests, "get", lambda url, **_kw: replies.pop(0))
+    monkeypatch.setattr(bw.time, "sleep", sleeps.append)
+    assert bw.fetch_usgs_pages("a") == [{"n": 1}]
+    assert len(sleeps) == 2
+
+
+def test_fetch_usgs_pages_gives_up_after_attempts(monkeypatch):
+    monkeypatch.setattr(bw.requests, "get", lambda url, **_kw: _Resp({}, 503))
+    monkeypatch.setattr(bw.time, "sleep", lambda s: None)
+    with pytest.raises(bw.requests.HTTPError):
+        bw.fetch_usgs_pages("a")
+
+
+def test_fetch_usgs_pages_does_not_retry_client_errors(monkeypatch):
+    calls: list[str] = []
+
+    def get(url, **_kw):
+        calls.append(url)
+        return _Resp({}, 400)
+
+    monkeypatch.setattr(bw.requests, "get", get)
+    with pytest.raises(bw.requests.HTTPError):
+        bw.fetch_usgs_pages("a")
+    assert calls == ["a"]
+
+
+def test_fetch_usgs_pages_raises_on_repeated_next_link(monkeypatch):
+    _serve(monkeypatch, {"a": _page([{"n": 1}], "a")})
+    with pytest.raises(RuntimeError, match="repeated next link"):
+        bw.fetch_usgs_pages("a")
+
+
+def test_fetch_usgs_dv_drops_nulls_and_sentinels(monkeypatch):
+    url = bw.usgs_daily_url("12119000", "00060", "2014-01-01", "2014-01-04")
+    feats = [
+        {"properties": {"time": "2014-01-01", "value": "512"}},
+        {"properties": {"time": "2014-01-02", "value": None}},
+        {"properties": {"time": "2014-01-03", "value": -999999}},
+        {"properties": {"time": "2014-01-04", "value": "498"}},
+    ]
+    _serve(monkeypatch, {url: _page(feats)})
+    df = bw.fetch_usgs_dv("12119000", "00060", "2014-01-01", "2014-01-04")
+    assert list(df["obs_date"]) == ["2014-01-01", "2014-01-04"]
+    assert list(df["value"]) == ["512", "498"]
+
+
+def test_fetch_usgs_dv_raises_on_empty_series(monkeypatch):
+    url = bw.usgs_daily_url("12119000", "00060", "2014-01-01", "2014-01-04")
+    _serve(monkeypatch, {url: _page([])})
+    with pytest.raises(ValueError, match="no series"):
+        bw.fetch_usgs_dv("12119000", "00060", "2014-01-01", "2014-01-04")
+
+
+def test_fetch_county_streamflow_tidy_frame(monkeypatch):
+    gages = bw.parse_usgs_series(
+        [_series("12119000", "CEDAR RIVER AT RENTON, WA", "2026-12-01", lon=-122.2, lat=47.5)],
+        active_since=date(2025, 12, 1),
+    )
+    monkeypatch.setattr(bw, "fetch_usgs_gages", lambda *a, **k: gages)
+    monkeypatch.setattr(
+        bw, "fetch_usgs_dv",
+        lambda site, *a: pd.DataFrame({"obs_date": ["2014-01-01"], "value": ["512"]}),
+    )
+    df = bw.fetch_county_streamflow("53033", "00060", "2014-01-01", date(2026, 12, 10))
+    assert list(df.columns) == [
+        "obs_date", "discharge_cfs", "site_no", "station_name", "lat", "lon"
+    ]
+    assert df.iloc[0].to_dict() == {
+        "obs_date": "2014-01-01", "discharge_cfs": "512", "site_no": "12119000",
+        "station_name": "CEDAR RIVER AT RENTON, WA", "lat": 47.5, "lon": -122.2,
+    }
+
+
+def test_fetch_county_streamflow_one_row_per_gage_day(monkeypatch):
+    # A site with two daily-mean discharge series (e.g. two sublocations) returns
+    # both from `daily`; raw.river is unique on (site_no, obs_date).
+    gages = bw.parse_usgs_series(
+        [_series("12119000", "CEDAR RIVER AT RENTON, WA", "2026-12-01")],
+        active_since=date(2025, 12, 1),
+    )
+    monkeypatch.setattr(bw, "fetch_usgs_gages", lambda *a, **k: gages)
+    monkeypatch.setattr(
+        bw, "fetch_usgs_dv",
+        lambda site, *a: pd.DataFrame(
+            {"obs_date": ["2014-01-01", "2014-01-01", "2014-01-02"], "value": ["512", "510", "498"]}
+        ),
+    )
+    df = bw.fetch_county_streamflow("53033", "00060", "2014-01-01", date(2026, 12, 10))
+    assert list(df["obs_date"]) == ["2014-01-01", "2014-01-02"]
+    assert list(df["discharge_cfs"]) == ["512", "498"]
+
+
+def test_fetch_county_streamflow_no_gages_is_empty(monkeypatch):
+    monkeypatch.setattr(
+        bw, "fetch_usgs_gages",
+        lambda *a, **k: bw.parse_usgs_series([], active_since=date(2025, 12, 1)),
+    )
+    df = bw.fetch_county_streamflow("53035", "00060", "2014-01-01", date(2026, 12, 10))
+    assert df.empty
+    assert "discharge_cfs" in df.columns
 
 
 # --------------------------------------------------------------------------- #

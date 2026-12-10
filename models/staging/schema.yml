@@ -265,7 +265,7 @@ models:
           - not_null
 
   - name: stg_river
-    description: Regional daily streamflow (USGS NWIS), one row per gage-day.
+    description: Regional daily streamflow (USGS Water Data), one row per gage-day.
     data_tests:
       - dbt_utils.unique_combination_of_columns:
           arguments:
