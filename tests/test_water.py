@@ -10,12 +10,14 @@ from __future__ import annotations
 import build_warehouse as bw
 
 
-def test_usgs_nwis_dv_url():
-    url = bw.usgs_nwis_dv_url("12119000", "00060", "2015-01-01", "2024-12-31")
+def test_usgs_daily_url():
+    # USGS Water Data OGC API (legacy NWIS dv stopped answering 2026-11-28).
+    url = bw.usgs_daily_url("12119000", "00060", "2015-01-01", "2024-12-31")
     assert url == (
-        "https://waterservices.usgs.gov/nwis/dv/?format=json"
-        "&sites=12119000&parameterCd=00060"
-        "&startDT=2015-01-01&endDT=2024-12-31"
+        "https://api.waterdata.usgs.gov/ogcapi/v0/collections/daily/items?f=json"
+        "&monitoring_location_id=USGS-12119000&parameter_code=00060"
+        "&statistic_id=00003&time=2015-01-01/2024-12-31"
+        "&properties=time,value&skipGeometry=true&limit=50000"
     )
 
 

@@ -172,10 +172,10 @@ WEATHER_REGIONAL_START_YEAR = 2014    # uniform per-station history window acros
 # --------------------------------------------------------------------------- #
 # Signature water body — four keyless federal networks, now region-wide        #
 # --------------------------------------------------------------------------- #
-# River: USGS NWIS streamflow. Cedar River at Renton was the Seattle-era gage;
+# River: USGS streamflow (Water Data OGC API since 2026-12; legacy NWIS dv is down). Cedar River at Renton was the Seattle-era gage;
 # headlines are now chosen by data completeness, and the build also pulls every active daily-discharge gage in each county by
 # countyCd (verified 2026-09-27: gages in 8/10 counties; Island & Kitsap none).
-USGS_CEDAR_RIVER_SITE = "12119000"   # USGS NWIS — Cedar River at Renton, WA
+USGS_CEDAR_RIVER_SITE = "12119000"   # USGS — Cedar River at Renton, WA
 USGS_FLOW_PARAM = "00060"            # discharge, cubic feet per second
 USGS_STATE = "WA"
 
@@ -475,7 +475,7 @@ DATA_SOURCES = (
     Source("noaa.weather", "Rain & Records", "NOAA", "https://www.ncei.noaa.gov/pub/data/ghcn/daily/ghcnd-inventory.txt",
            "station", "GHCN-Daily temperature stations across the region", "Station/day/measurement",
            "Every county's charts use its headline station (most days with rain and temperature); 2014 onward. A station is not every city's weather."),
-    Source("usgs.water", "Water", "USGS", "https://waterservices.usgs.gov/nwis/dv/",
+    Source("usgs.water", "Water", "USGS", "https://api.waterdata.usgs.gov/ogcapi/v0/",
            "station", "USGS streamflow gages, region counties (Island & Kitsap have none)", "Station/day streamflow",
            "Per-county headline gage; not regional water supply or every watershed. 2014 onward."),
     Source("noaa.tides", "Water", "NOAA", "https://tidesandcurrents.noaa.gov/",

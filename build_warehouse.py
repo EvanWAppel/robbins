@@ -245,63 +245,127 @@ def fetch_aqs_year(
 
 
 # --------------------------------------------------------------------------- #
-# Water — three keyless federal feeds (USGS NWIS, NOAA CO-OPS, NRCS SNOTEL)     #
+# Water — keyless federal feeds (USGS Water Data, NOAA CO-OPS, NRCS SNOTEL)     #
 # --------------------------------------------------------------------------- #
-def usgs_nwis_dv_url(site: str, param: str, start: str, end: str) -> str:
-    """USGS NWIS daily-values JSON for one site + parameter over a date range."""
+# Legacy NWIS dv (waterservices.usgs.gov) stopped answering on 2026-11-28 (found
+# in gregan, D14 there). Streamflow now comes from the USGS Water Data OGC API:
+# combined-metadata finds each county's daily-mean discharge gages, then one
+# daily call per gage. Same port as gregan's fetch_usgs_dv.
+USGS_OGC_BASE = "https://api.waterdata.usgs.gov/ogcapi/v0/collections"
+USGS_DAILY_MEAN = "00003"
+# One daily page holds 50,000 days (~137 years), so a real fetch is one page; the
+# cap turns a misbehaving cursor into a loud failure instead of a hung build.
+USGS_MAX_PAGES = 50
+# NWIS's siteStatus=active had no OGC equivalent: a gage counts as active when its
+# daily-mean series has a value within this many days of the build.
+USGS_ACTIVE_DAYS = 400
+USGS_HEADERS = {"User-Agent": "robbins/0.1 (puget sound open-data)"}
+
+
+def usgs_daily_url(site: str, param: str, start: str, end: str) -> str:
+    """USGS Water Data daily means for one site + parameter over a date range."""
     return (
-        "https://waterservices.usgs.gov/nwis/dv/?format=json"
-        f"&sites={site}&parameterCd={param}"
-        f"&startDT={start}&endDT={end}"
+        f"{USGS_OGC_BASE}/daily/items?f=json"
+        f"&monitoring_location_id=USGS-{site}&parameter_code={param}"
+        f"&statistic_id={USGS_DAILY_MEAN}&time={start}/{end}"
+        "&properties=time,value&skipGeometry=true&limit=50000"
     )
 
 
-def usgs_nwis_dv_county_url(fips5: str, param: str, start: str, end: str) -> str:
-    """USGS NWIS daily-values JSON for every active gage in one county.
+def usgs_county_series_url(fips5: str, param: str) -> str:
+    """Every stream gage's daily-mean ``param`` series in one county.
 
-    ``fips5`` is the 5-digit state+county FIPS (e.g. ``53033`` = King). The
-    response carries one ``timeSeries`` per gage; a county with no gage returns
-    an empty ``timeSeries`` list, which :func:`parse_usgs_dv` renders as an empty
-    frame (not an error) — some region counties genuinely have none.
+    ``fips5`` is the 5-digit state+county FIPS (e.g. ``53033`` = King), split into
+    the API's ``state_code`` (``53``) and ``county_code`` (``033``).
     """
     return (
-        "https://waterservices.usgs.gov/nwis/dv/?format=json"
-        f"&countyCd={fips5}&parameterCd={param}&statCd=00003&siteStatus=active"
-        f"&startDT={start}&endDT={end}"
+        f"{USGS_OGC_BASE}/combined-metadata/items?f=json"
+        f"&state_code={fips5[:2]}&county_code={fips5[2:]}&site_type_code=ST"
+        f"&parameter_code={param}&statistic_id={USGS_DAILY_MEAN}&limit=10000"
     )
+
+
+def fetch_usgs_pages(url: str) -> list[dict]:
+    """All features behind an OGC API items URL, following ``next`` links.
+
+    Raises on a repeated ``next`` link or more than ``USGS_MAX_PAGES`` pages rather
+    than looping forever.
+    """
+    features: list[dict] = []
+    seen: set[str] = set()
+    next_url: str | None = url
+    while next_url:
+        if next_url in seen:
+            raise RuntimeError(f"USGS API sent a repeated next link: {next_url}")
+        if len(seen) >= USGS_MAX_PAGES:
+            raise RuntimeError(f"USGS API paged more than {USGS_MAX_PAGES} pages: {url}")
+        seen.add(next_url)
+        resp = requests.get(next_url, timeout=SODA_TIMEOUT, headers=USGS_HEADERS)
+        resp.raise_for_status()
+        page = resp.json()
+        features.extend(page["features"])
+        next_url = next(
+            (ln["href"] for ln in page.get("links", []) if ln.get("rel") == "next"), None
+        )
+    return features
+
+
+# The gage columns every county discovery frame carries (also the empty shape).
+_USGS_GAGE_COLUMNS = ["site_no", "station_name", "lat", "lon"]
+
+
+def parse_usgs_series(features: list[dict], active_since: date) -> pd.DataFrame:
+    """combined-metadata features -> one row per active daily-mean gage.
+
+    Keeps daily-mean series whose ``end`` is on or after ``active_since``; a series
+    with no ``end`` can't be shown active and is skipped. ``site_no`` drops the
+    ``USGS-`` prefix so it matches the ids raw.river has always carried. A county
+    with no gage yields an empty frame, a normal state for Island and Kitsap.
+    """
+    rows: list[dict] = []
+    for feat in features:
+        props = feat.get("properties") or {}
+        if props.get("statistic_id") != USGS_DAILY_MEAN:
+            continue
+        end = props.get("end")
+        if not end or date.fromisoformat(str(end)[:10]) < active_since:
+            continue
+        lon, lat = ((feat.get("geometry") or {}).get("coordinates") or [None, None])[:2]
+        rows.append(
+            {
+                "site_no": str(props["monitoring_location_id"]).removeprefix("USGS-"),
+                "station_name": props.get("monitoring_location_name", ""),
+                "lat": lat,
+                "lon": lon,
+            }
+        )
+    df = pd.DataFrame(rows, columns=_USGS_GAGE_COLUMNS)
+    return df.drop_duplicates("site_no").reset_index(drop=True)
+
+
+def fetch_usgs_gages(fips5: str, param: str, today: date) -> pd.DataFrame:
+    """Active daily-mean gages for ``param`` in one county (may be empty)."""
+    features = fetch_usgs_pages(usgs_county_series_url(fips5, param))
+    active_since = date.fromordinal(today.toordinal() - USGS_ACTIVE_DAYS)
+    gages = parse_usgs_series(features, active_since)
+    log.info("  USGS county %s: %d series, %d active gages", fips5, len(features), len(gages))
+    return gages
 
 
 # The tidy columns every USGS streamflow frame carries (also the empty-frame shape).
 _USGS_COLUMNS = ["obs_date", "discharge_cfs", "site_no", "station_name", "lat", "lon"]
 
 
-def parse_usgs_dv(payload: dict) -> pd.DataFrame:
-    """USGS NWIS dv JSON -> tidy daily frame, one row per (gage, day).
-
-    Handles the single-site and multi-site (county) responses identically by
-    iterating every ``timeSeries``. Each carries its own gage id, name, and
-    coordinates in ``sourceInfo``. An empty ``timeSeries`` yields an empty frame
-    with the standard columns so callers can treat "no gage" as a normal state.
-    """
-    rows: list[dict] = []
-    for ts in payload.get("value", {}).get("timeSeries", []):
-        info = ts.get("sourceInfo", {})
-        site_no = info.get("siteCode", [{}])[0].get("value", "")
-        name = info.get("siteName", "")
-        geo = info.get("geoLocation", {}).get("geogLocation", {})
-        lat, lon = geo.get("latitude"), geo.get("longitude")
-        for obs in ts.get("values", [{}])[0].get("value", []):
-            rows.append(
-                {
-                    "obs_date": obs.get("dateTime"),
-                    "discharge_cfs": obs.get("value"),
-                    "site_no": site_no,
-                    "station_name": name,
-                    "lat": lat,
-                    "lon": lon,
-                }
-            )
-    return pd.DataFrame(rows, columns=_USGS_COLUMNS)
+def fetch_county_streamflow(fips5: str, param: str, start: str, today: date) -> pd.DataFrame:
+    """Daily ``param`` for every active gage in one county, one row per (gage, day)."""
+    gages = fetch_usgs_gages(fips5, param, today)
+    frames: list[pd.DataFrame] = []
+    for gage in gages.to_dict("records"):
+        dv = fetch_usgs_dv(gage["site_no"], param, start, today.isoformat())
+        frames.append(dv.rename(columns={"value": "discharge_cfs"}).assign(**gage))
+    if not frames:
+        return pd.DataFrame(columns=_USGS_COLUMNS)
+    return pd.concat(frames, ignore_index=True)[_USGS_COLUMNS]
 
 
 def add_headline_flag(
@@ -432,20 +496,22 @@ def snotel_daily_csv_url(
 
 
 def fetch_usgs_dv(site: str, param: str, start: str, end: str) -> pd.DataFrame:
-    """USGS daily values -> DataFrame[obs_date, value]. Raises on an empty series."""
-    url = usgs_nwis_dv_url(site, param, start, end)
-    log.info("USGS NWIS fetch %s param %s (%s..%s)", site, param, start, end)
-    resp = requests.get(url, timeout=SODA_TIMEOUT)
-    resp.raise_for_status()
-    series = resp.json()["value"]["timeSeries"]
-    if not series:
-        raise ValueError(f"USGS NWIS returned no series for {site}/{param}")
-    values = series[0]["values"][0]["value"]
-    df = pd.DataFrame(values)[["dateTime", "value"]].rename(
-        columns={"dateTime": "obs_date"}
-    )
+    """USGS daily means -> DataFrame[obs_date, value].
+
+    Drops null values and legacy -999999 sentinels; raises when nothing real is left.
+    """
+    log.info("USGS daily fetch %s param %s (%s..%s)", site, param, start, end)
+    features = fetch_usgs_pages(usgs_daily_url(site, param, start, end))
+    if not features:
+        raise ValueError(f"USGS daily API returned no series for {site}/{param}")
+    df = pd.DataFrame([f["properties"] for f in features])[["time", "value"]]
+    df = df.rename(columns={"time": "obs_date"})
+    numeric = pd.to_numeric(df["value"], errors="coerce")
+    df = df[df["value"].notna() & (numeric != -999999)]
+    if df.empty:
+        raise ValueError(f"USGS daily API returned no real values for {site}/{param}")
     log.info("  USGS %s: %d daily rows", site, len(df))
-    return df
+    return df.reset_index(drop=True)
 
 
 def fetch_noaa_tides_monthly(station: str, begin: str, end: str) -> pd.DataFrame:
@@ -982,21 +1048,19 @@ def build_trees(con: duckdb.DuckDBPyConnection) -> None:
 def build_river(con: duckdb.DuckDBPyConnection) -> None:
     """Regional daily streamflow — every active USGS gage in each region county.
 
-    One county-scoped NWIS call per county (``countyCd``); counties with no gage
-    (Island, Kitsap) return an empty series and are logged, not treated as an
-    error. Rows carry gage id, county, and coordinates; the county headline is
-    the gage with the most valid daily discharge observations.
+    Gage discovery per county from the USGS Water Data OGC API, then one daily
+    call per gage. Counties with no gage (Island, Kitsap) yield an empty frame and
+    are logged, not treated as an error. Rows carry gage id, county, and
+    coordinates; the county headline is the gage with the most valid daily
+    discharge observations.
     """
     today = datetime.now(UTC).date()
     frames: list[pd.DataFrame] = []
     for fips, county_name in cfg.REGION_COUNTIES.items():
-        url = usgs_nwis_dv_county_url(
-            fips, cfg.USGS_FLOW_PARAM, f"{cfg.WATER_START_YEAR}-01-01", today.isoformat()
-        )
         log.info("USGS river fetch %s County (%s)", county_name, fips)
-        resp = requests.get(url, timeout=SODA_TIMEOUT)
-        resp.raise_for_status()
-        df = parse_usgs_dv(resp.json())
+        df = fetch_county_streamflow(
+            fips, cfg.USGS_FLOW_PARAM, f"{cfg.WATER_START_YEAR}-01-01", today
+        )
         if df.empty:
             log.info("  no active streamflow gages in %s County", county_name)
             continue

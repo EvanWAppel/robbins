@@ -243,3 +243,18 @@ dropping Tacoma from regional permits (loses Pierce County's largest city), and 
 ArcGIS token (a credential for a public demo, and Tacoma hasn't offered one). Risk: a
 `_DEV` service can drift or disappear without notice. A Jira follow-up tracks asking
 Tacoma whether a public production layer is coming back.
+
+## 2026-12-10 — Streamflow from the USGS Water Data OGC API (drafted by Claude, awaiting Evan's confirmation)
+
+Legacy NWIS dv (`waterservices.usgs.gov/nwis/dv`) stopped answering on 2026-11-28,
+found by gregan (its D14), so `build_river` would fail every Docker build. Gage
+discovery now reads `combined-metadata` filtered by `state_code` + `county_code`,
+stream sites, discharge `00060` and the daily mean `00003`; each gage's values then
+come from `daily`, one call per gage, the same fetcher gregan ships. `raw.river`
+keeps its columns and `site_no` ids, so staging and marts are unchanged.
+NWIS's `siteStatus=active` has no OGC filter, so a gage counts as active when its
+daily-mean series has a value in the last 400 days (`USGS_ACTIVE_DAYS`).
+**Rejected:** a bbox query on `daily` (pulls gages across county lines and every
+statistic), and keeping NWIS behind a fallback (the service is down, not flaky).
+Not verified against the live API from the cloud session (usgs.gov unreachable
+there); the Docker build's page smoke test is the first live check.
